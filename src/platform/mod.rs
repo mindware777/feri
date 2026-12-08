@@ -7,5 +7,4 @@ pub(crate) use x11::Window;
 
 pub(crate) enum Event {
     Close,
-    Resize(u32, u32),
 }

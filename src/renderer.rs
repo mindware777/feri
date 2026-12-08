@@ -1,6 +1,7 @@
 //! Vulkan forward renderer: textured, lit meshes with a depth buffer.
 //! Kept simple on purpose (host-visible buffers, one pipeline).
 
+use crate::gfx2d::{Batch2D, Vertex2D};
 use crate::math::Mat4;
 use crate::mesh::{MeshData, Vertex};
 use crate::png::Image;
@@ -9,20 +10,53 @@ use std::ffi::{CStr, c_void};
 
 const FRAMES_IN_FLIGHT: usize = 2;
 const DEPTH_FORMAT: vk::Format = vk::Format::D32_SFLOAT;
-const MAX_MESHES: u32 = 1024;
+const MAX_TEXTURES: u32 = 1024;
 static VERT_SPV: &[u8] = include_bytes!("../shaders/mesh.vert.spv");
 static FRAG_SPV: &[u8] = include_bytes!("../shaders/mesh.frag.spv");
+static SPRITE_VERT_SPV: &[u8] = include_bytes!("../shaders/sprite.vert.spv");
+static SPRITE_FRAG_SPV: &[u8] = include_bytes!("../shaders/sprite.frag.spv");
 
 /// Handle to a mesh uploaded to the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Mesh(pub(crate) usize);
+
+/// Handle to a texture uploaded to the GPU. `Texture::WHITE` is a 1x1 white
+/// texture, used for flat-colored rectangles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Texture(pub(crate) usize);
+
+impl Texture {
+    pub const WHITE: Texture = Texture(0);
+}
+
+/// How a texture is sampled when scaled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Filter {
+    /// Blocky; right for pixel art and Kenney's palette colormaps.
+    Nearest,
+    /// Smooth; right for UI art and photos.
+    Linear,
+}
+
+struct TextureEntry {
+    image: GpuImage,
+    set: vk::DescriptorSet,
+    size: (u32, u32),
+}
+
+/// Host-visible vertex buffer kept mapped, reused every frame.
+struct MappedBuffer {
+    buffer: Buffer,
+    ptr: *mut u8,
+    capacity: usize,
+}
 
 struct Buffer {
     buffer: vk::Buffer,
     memory: vk::DeviceMemory,
 }
 
-struct Texture {
+struct GpuImage {
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,
@@ -33,7 +67,6 @@ struct GpuMesh {
     indices: Buffer,
     index_count: u32,
     texture: Texture,
-    set: vk::DescriptorSet,
 }
 
 struct Frame {
@@ -48,7 +81,7 @@ struct Swapchain {
     views: Vec<vk::ImageView>,
     framebuffers: Vec<vk::Framebuffer>,
     render_done: Vec<vk::Semaphore>,
-    depth: Texture,
+    depth: GpuImage,
 }
 
 pub(crate) struct Renderer {
@@ -68,11 +101,19 @@ pub(crate) struct Renderer {
     pipeline_layout: vk::PipelineLayout,
     pipeline: vk::Pipeline,
     desc_pool: vk::DescriptorPool,
-    sampler: vk::Sampler,
+    /// `[nearest, linear]`, indexed by `Filter as usize`.
+    samplers: [vk::Sampler; 2],
+    layout_2d: vk::PipelineLayout,
+    pipeline_2d: vk::Pipeline,
+    /// One per frame in flight, grown on demand.
+    sprite_buffers: Vec<Option<MappedBuffer>>,
+    textures: Vec<TextureEntry>,
     cmd_pool: vk::CommandPool,
     frames: Vec<Frame>,
     frame: usize,
     meshes: Vec<GpuMesh>,
+    /// Set when the swapchain is out of date (e.g. after minimize); the
+    /// window size itself never changes at runtime.
     needs_resize: bool,
     pub(crate) clear_color: [f32; 4],
 }
@@ -178,29 +219,40 @@ impl Renderer {
 
             let sizes = [vk::DescriptorPoolSize::default()
                 .ty(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-                .descriptor_count(MAX_MESHES)];
+                .descriptor_count(MAX_TEXTURES)];
             let desc_pool = device
                 .create_descriptor_pool(
                     &vk::DescriptorPoolCreateInfo::default()
                         .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-                        .max_sets(MAX_MESHES)
+                        .max_sets(MAX_TEXTURES)
                         .pool_sizes(&sizes),
                     None,
                 )
                 .map_err(|e| e.to_string())?;
-            // Nearest filtering suits Kenney's palette-style colormaps.
-            let sampler = device
-                .create_sampler(
+            let make_sampler = |filter: vk::Filter| {
+                device.create_sampler(
                     &vk::SamplerCreateInfo::default()
-                        .mag_filter(vk::Filter::NEAREST)
-                        .min_filter(vk::Filter::NEAREST)
-                        .address_mode_u(vk::SamplerAddressMode::REPEAT)
-                        .address_mode_v(vk::SamplerAddressMode::REPEAT)
-                        .address_mode_w(vk::SamplerAddressMode::REPEAT)
+                        .mag_filter(filter)
+                        .min_filter(filter)
+                        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+                        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
                         .max_lod(0.0),
                     None,
                 )
+            };
+            let samplers = [
+                make_sampler(vk::Filter::NEAREST).map_err(|e| e.to_string())?,
+                make_sampler(vk::Filter::LINEAR).map_err(|e| e.to_string())?,
+            ];
+            let push_2d = [vk::PushConstantRange::default().stage_flags(vk::ShaderStageFlags::VERTEX).size(8)];
+            let layout_2d = device
+                .create_pipeline_layout(
+                    &vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&push_2d),
+                    None,
+                )
                 .map_err(|e| e.to_string())?;
+            let pipeline_2d = create_pipeline_2d(&device, render_pass, layout_2d)?;
 
             let cmd_pool = device
                 .create_command_pool(
@@ -245,7 +297,11 @@ impl Renderer {
                 pipeline_layout,
                 pipeline,
                 desc_pool,
-                sampler,
+                samplers,
+                layout_2d,
+                pipeline_2d,
+                sprite_buffers: (0..FRAMES_IN_FLIGHT).map(|_| None).collect(),
+                textures: Vec::new(),
                 cmd_pool,
                 frames,
                 frame: 0,
@@ -254,17 +310,10 @@ impl Renderer {
                 clear_color: [0.55, 0.75, 0.95, 1.0],
             };
             r.create_swapchain(size)?;
+            let white = r.create_texture(&Image::solid([255; 4]), Filter::Nearest)?;
+            debug_assert_eq!(white, Texture::WHITE);
             Ok(r)
         }
-    }
-
-    pub(crate) fn resize(&mut self) {
-        self.needs_resize = true;
-    }
-
-    /// Current drawable size in pixels.
-    pub(crate) fn extent(&self) -> (u32, u32) {
-        self.swapchain.as_ref().map(|s| (s.extent.width, s.extent.height)).unwrap_or((0, 0))
     }
 
     unsafe fn create_swapchain(&mut self, size: (u32, u32)) -> Result<(), String> {
@@ -361,7 +410,7 @@ impl Renderer {
             for sem in s.render_done {
                 self.device.destroy_semaphore(sem, None);
             }
-            self.destroy_texture(s.depth);
+            self.destroy_image(s.depth);
             self.swapchain_fn.destroy_swapchain(s.handle, None);
         }
     }
@@ -424,7 +473,7 @@ impl Renderer {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         aspect: vk::ImageAspectFlags,
-    ) -> Result<Texture, String> {
+    ) -> Result<GpuImage, String> {
         unsafe {
             let image = self
                 .device
@@ -453,11 +502,11 @@ impl Renderer {
                 .map_err(|e| e.to_string())?;
             self.device.bind_image_memory(image, memory, 0).map_err(|e| e.to_string())?;
             let view = self.create_view(image, format, aspect)?;
-            Ok(Texture { image, memory, view })
+            Ok(GpuImage { image, memory, view })
         }
     }
 
-    fn destroy_texture(&self, t: Texture) {
+    fn destroy_image(&self, t: GpuImage) {
         unsafe {
             self.device.destroy_image_view(t.view, None);
             self.device.destroy_image(t.image, None);
@@ -472,7 +521,7 @@ impl Renderer {
         }
     }
 
-    fn upload_texture(&self, img: &Image) -> Result<Texture, String> {
+    fn upload_texture(&self, img: &Image) -> Result<GpuImage, String> {
         let tex = self.create_image(
             img.width,
             img.height,
@@ -480,7 +529,18 @@ impl Renderer {
             vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
             vk::ImageAspectFlags::COLOR,
         )?;
-        let staging = self.create_buffer(&img.rgba, vk::BufferUsageFlags::TRANSFER_SRC)?;
+        self.transfer(tex.image, &img.rgba, 0, img.width, img.height, vk::ImageLayout::UNDEFINED)?;
+        Ok(tex)
+    }
+
+    /// Copy `bytes` (tightly packed RGBA rows) into `image` at row `y`,
+    /// leaving it ready for sampling. Blocks until the GPU is idle, which is
+    /// fine for loads and occasional glyph-atlas updates.
+    fn transfer(&self, image: vk::Image, bytes: &[u8], y: u32, width: u32, height: u32, from: vk::ImageLayout) -> Result<(), String> {
+        if from != vk::ImageLayout::UNDEFINED {
+            unsafe { self.device.device_wait_idle().map_err(|e| e.to_string())? };
+        }
+        let staging = self.create_buffer(bytes, vk::BufferUsageFlags::TRANSFER_SRC)?;
         unsafe {
             let cmd = self
                 .device
@@ -501,16 +561,17 @@ impl Renderer {
                 ..Default::default()
             };
             let to_dst = vk::ImageMemoryBarrier::default()
-                .image(tex.image)
-                .old_layout(vk::ImageLayout::UNDEFINED)
+                .image(image)
+                .old_layout(from)
                 .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_access_mask(if from == vk::ImageLayout::UNDEFINED { vk::AccessFlags::empty() } else { vk::AccessFlags::SHADER_READ })
                 .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
                 .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
                 .subresource_range(range);
             self.device.cmd_pipeline_barrier(
                 cmd,
-                vk::PipelineStageFlags::TOP_OF_PIPE,
+                if from == vk::ImageLayout::UNDEFINED { vk::PipelineStageFlags::TOP_OF_PIPE } else { vk::PipelineStageFlags::FRAGMENT_SHADER },
                 vk::PipelineStageFlags::TRANSFER,
                 vk::DependencyFlags::empty(),
                 &[],
@@ -523,11 +584,12 @@ impl Renderer {
                     layer_count: 1,
                     ..Default::default()
                 })
-                .image_extent(vk::Extent3D { width: img.width, height: img.height, depth: 1 });
+                .image_offset(vk::Offset3D { x: 0, y: y as i32, z: 0 })
+                .image_extent(vk::Extent3D { width, height, depth: 1 });
             self.device.cmd_copy_buffer_to_image(
                 cmd,
                 staging.buffer,
-                tex.image,
+                image,
                 vk::ImageLayout::TRANSFER_DST_OPTIMAL,
                 &[region],
             );
@@ -554,20 +616,18 @@ impl Renderer {
             self.device.free_command_buffers(self.cmd_pool, &cmds);
         }
         self.destroy_buffer(staging);
-        Ok(tex)
+        Ok(())
     }
 
-    pub(crate) fn create_mesh(&mut self, data: &MeshData) -> Result<Mesh, String> {
-        let white = Image::solid([255; 4]);
-        let texture = self.upload_texture(data.texture.as_ref().unwrap_or(&white))?;
-        let vbytes = unsafe {
-            std::slice::from_raw_parts(data.vertices.as_ptr().cast::<u8>(), std::mem::size_of_val(&data.vertices[..]))
-        };
-        let ibytes = unsafe {
-            std::slice::from_raw_parts(data.indices.as_ptr().cast::<u8>(), std::mem::size_of_val(&data.indices[..]))
-        };
-        let vertices = self.create_buffer(vbytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
-        let indices = self.create_buffer(ibytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+    /// Overwrite rows `y..y+height` of a texture (full width `width`).
+    pub(crate) fn update_texture_rows(&mut self, t: Texture, y: u32, width: u32, height: u32, rows: &[u8]) -> Result<(), String> {
+        let image = self.textures.get(t.0).ok_or("no such texture")?.image.image;
+        self.transfer(image, rows, y, width, height, vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+    }
+
+    /// Upload an RGBA image as a sampled texture.
+    pub(crate) fn create_texture(&mut self, img: &Image, filter: Filter) -> Result<Texture, String> {
+        let image = self.upload_texture(img)?;
         let set = unsafe {
             let layouts = [self.set_layout];
             let set = self
@@ -575,10 +635,10 @@ impl Renderer {
                 .allocate_descriptor_sets(
                     &vk::DescriptorSetAllocateInfo::default().descriptor_pool(self.desc_pool).set_layouts(&layouts),
                 )
-                .map_err(|e| format!("allocate_descriptor_sets (max {MAX_MESHES} meshes): {e}"))?[0];
+                .map_err(|e| format!("allocate_descriptor_sets (max {MAX_TEXTURES} textures): {e}"))?[0];
             let info = [vk::DescriptorImageInfo::default()
-                .sampler(self.sampler)
-                .image_view(texture.view)
+                .sampler(self.samplers[filter as usize])
+                .image_view(image.view)
                 .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)];
             let write = vk::WriteDescriptorSet::default()
                 .dst_set(set)
@@ -588,12 +648,58 @@ impl Renderer {
             self.device.update_descriptor_sets(&[write], &[]);
             set
         };
-        self.meshes.push(GpuMesh { vertices, indices, index_count: data.indices.len() as u32, texture, set });
+        self.textures.push(TextureEntry { image, set, size: (img.width, img.height) });
+        Ok(Texture(self.textures.len() - 1))
+    }
+
+    pub(crate) fn texture_size(&self, t: Texture) -> (u32, u32) {
+        self.textures.get(t.0).map(|e| e.size).unwrap_or((0, 0))
+    }
+
+    pub(crate) fn create_mesh(&mut self, data: &MeshData) -> Result<Mesh, String> {
+        // Mesh colormaps are palette swatches: nearest keeps them exact.
+        let texture = match &data.texture {
+            Some(img) => self.create_texture(img, Filter::Nearest)?,
+            None => Texture::WHITE,
+        };
+        let vbytes = as_bytes(&data.vertices);
+        let ibytes = as_bytes(&data.indices);
+        let vertices = self.create_buffer(vbytes, vk::BufferUsageFlags::VERTEX_BUFFER)?;
+        let indices = self.create_buffer(ibytes, vk::BufferUsageFlags::INDEX_BUFFER)?;
+        self.meshes.push(GpuMesh { vertices, indices, index_count: data.indices.len() as u32, texture });
         Ok(Mesh(self.meshes.len() - 1))
     }
 
-    /// Draw one frame: every `(mesh, model)` pair with the given view-projection.
-    pub(crate) fn render(&mut self, view_proj: Mat4, draws: &[(Mesh, Mat4)], size: (u32, u32)) {
+    /// Copy this frame's sprite vertices into the frame's mapped buffer.
+    fn upload_sprites(&mut self, verts: &[Vertex2D]) -> Result<Option<vk::Buffer>, String> {
+        if verts.is_empty() {
+            return Ok(None);
+        }
+        let bytes = as_bytes(verts);
+        let slot = self.frame;
+        if self.sprite_buffers[slot].as_ref().is_none_or(|b| b.capacity < bytes.len()) {
+            if let Some(old) = self.sprite_buffers[slot].take() {
+                unsafe { self.device.unmap_memory(old.buffer.memory) };
+                self.destroy_buffer(old.buffer);
+            }
+            let capacity = bytes.len().next_power_of_two().max(64 * 1024);
+            let buffer = self.create_buffer(&vec![0u8; capacity], vk::BufferUsageFlags::VERTEX_BUFFER)?;
+            let ptr = unsafe {
+                self.device
+                    .map_memory(buffer.memory, 0, vk::WHOLE_SIZE, vk::MemoryMapFlags::empty())
+                    .map_err(|e| e.to_string())?
+                    .cast()
+            };
+            self.sprite_buffers[slot] = Some(MappedBuffer { buffer, ptr, capacity });
+        }
+        let b = self.sprite_buffers[slot].as_ref().unwrap();
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), b.ptr, bytes.len()) };
+        Ok(Some(b.buffer.buffer))
+    }
+
+    /// Draw one frame: every `(mesh, model)` pair with the given
+    /// view-projection, then the 2D batch on top.
+    pub(crate) fn render(&mut self, view_proj: Mat4, draws: &[(Mesh, Mat4)], sprites: &Batch2D, size: (u32, u32)) {
         unsafe {
             if self.needs_resize || self.swapchain.is_none() {
                 self.needs_resize = false;
@@ -618,6 +724,13 @@ impl Renderer {
                 Err(e) => panic!("feri: acquire_next_image: {e}"),
             };
             let _ = self.device.reset_fences(&[frame.in_flight]);
+            // Safe to overwrite: this frame slot's fence has signaled.
+            let sprite_buf = self.upload_sprites(&sprites.vertices).unwrap_or_else(|e| {
+                eprintln!("feri: sprites: {e}");
+                None
+            });
+            let sc = self.swapchain.as_ref().unwrap();
+            let frame = &self.frames[self.frame];
 
             let cmd = frame.cmd;
             let d = &self.device;
@@ -653,12 +766,23 @@ impl Renderer {
             for (mesh, model) in draws {
                 let Some(m) = self.meshes.get(mesh.0) else { continue };
                 let push = [view_proj * *model, *model];
-                let bytes = std::slice::from_raw_parts(push.as_ptr().cast::<u8>(), 128);
-                d.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::VERTEX, 0, bytes);
-                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[m.set], &[]);
+                d.cmd_push_constants(cmd, self.pipeline_layout, vk::ShaderStageFlags::VERTEX, 0, as_bytes(&push));
+                let set = self.textures[m.texture.0].set;
+                d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_layout, 0, &[set], &[]);
                 d.cmd_bind_vertex_buffers(cmd, 0, &[m.vertices.buffer], &[0]);
                 d.cmd_bind_index_buffer(cmd, m.indices.buffer, 0, vk::IndexType::UINT32);
                 d.cmd_draw_indexed(cmd, m.index_count, 1, 0, 0, 0);
+            }
+            if let Some(buf) = sprite_buf {
+                d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, self.pipeline_2d);
+                let screen = [sc.extent.width as f32, sc.extent.height as f32];
+                d.cmd_push_constants(cmd, self.layout_2d, vk::ShaderStageFlags::VERTEX, 0, as_bytes(&screen));
+                d.cmd_bind_vertex_buffers(cmd, 0, &[buf], &[0]);
+                for &(tex, first, count) in &sprites.runs {
+                    let Some(t) = self.textures.get(tex.0) else { continue };
+                    d.cmd_bind_descriptor_sets(cmd, vk::PipelineBindPoint::GRAPHICS, self.layout_2d, 0, &[t.set], &[]);
+                    d.cmd_draw(cmd, count, 1, first, 0);
+                }
             }
             d.cmd_end_render_pass(cmd);
             let _ = d.end_command_buffer(cmd);
@@ -703,14 +827,24 @@ impl Drop for Renderer {
             for m in std::mem::take(&mut self.meshes) {
                 self.destroy_buffer(m.vertices);
                 self.destroy_buffer(m.indices);
-                self.destroy_texture(m.texture);
+            }
+            for t in std::mem::take(&mut self.textures) {
+                self.destroy_image(t.image);
+            }
+            for b in std::mem::take(&mut self.sprite_buffers).into_iter().flatten() {
+                self.device.unmap_memory(b.buffer.memory);
+                self.destroy_buffer(b.buffer);
             }
             for f in &self.frames {
                 self.device.destroy_semaphore(f.image_available, None);
                 self.device.destroy_fence(f.in_flight, None);
             }
             self.device.destroy_command_pool(self.cmd_pool, None);
-            self.device.destroy_sampler(self.sampler, None);
+            for s in self.samplers {
+                self.device.destroy_sampler(s, None);
+            }
+            self.device.destroy_pipeline(self.pipeline_2d, None);
+            self.device.destroy_pipeline_layout(self.layout_2d, None);
             self.device.destroy_descriptor_pool(self.desc_pool, None);
             self.device.destroy_pipeline(self.pipeline, None);
             self.device.destroy_pipeline_layout(self.pipeline_layout, None);
@@ -777,28 +911,60 @@ fn shader(device: &ash::Device, spv: &[u8]) -> Result<vk::ShaderModule, String> 
     }
 }
 
+/// Reinterpret plain-old-data as bytes for upload.
+fn as_bytes<T: Copy>(v: &[T]) -> &[u8] {
+    unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
+}
+
 fn create_pipeline(device: &ash::Device, pass: vk::RenderPass, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
-    let vs = shader(device, VERT_SPV)?;
-    let fs = shader(device, FRAG_SPV)?;
-    let stages = [
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
-        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
-    ];
-    let binding = [vk::VertexInputBindingDescription {
-        binding: 0,
-        stride: std::mem::size_of::<Vertex>() as u32,
-        input_rate: vk::VertexInputRate::VERTEX,
-    }];
-    let attr = |location, format, offset| vk::VertexInputAttributeDescription { location, binding: 0, format, offset };
     let attrs = [
         attr(0, vk::Format::R32G32B32_SFLOAT, 0),
         attr(1, vk::Format::R32G32B32_SFLOAT, 12),
         attr(2, vk::Format::R32G32_SFLOAT, 24),
         attr(3, vk::Format::R32G32B32_SFLOAT, 32),
     ];
+    build_pipeline(device, pass, layout, VERT_SPV, FRAG_SPV, std::mem::size_of::<Vertex>(), &attrs, false)
+}
+
+/// Screen-space sprites: alpha blended, no depth test or write.
+fn create_pipeline_2d(device: &ash::Device, pass: vk::RenderPass, layout: vk::PipelineLayout) -> Result<vk::Pipeline, String> {
+    let attrs = [
+        attr(0, vk::Format::R32G32_SFLOAT, 0),
+        attr(1, vk::Format::R32G32_SFLOAT, 8),
+        attr(2, vk::Format::R32G32B32A32_SFLOAT, 16),
+    ];
+    build_pipeline(device, pass, layout, SPRITE_VERT_SPV, SPRITE_FRAG_SPV, std::mem::size_of::<Vertex2D>(), &attrs, true)
+}
+
+fn attr(location: u32, format: vk::Format, offset: u32) -> vk::VertexInputAttributeDescription {
+    vk::VertexInputAttributeDescription { location, binding: 0, format, offset }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pipeline(
+    device: &ash::Device,
+    pass: vk::RenderPass,
+    layout: vk::PipelineLayout,
+    vert: &[u8],
+    frag: &[u8],
+    stride: usize,
+    attrs: &[vk::VertexInputAttributeDescription],
+    overlay: bool,
+) -> Result<vk::Pipeline, String> {
+    let vs = shader(device, vert)?;
+    let fs = shader(device, frag)?;
+    let stages = [
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(vs).name(c"main"),
+        vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::FRAGMENT).module(fs).name(c"main"),
+    ];
+    let binding = [vk::VertexInputBindingDescription {
+        binding: 0,
+        stride: stride as u32,
+        input_rate: vk::VertexInputRate::VERTEX,
+    }];
     let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
         .vertex_binding_descriptions(&binding)
-        .vertex_attribute_descriptions(&attrs);
+        .vertex_attribute_descriptions(attrs);
     let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
     let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
     // No culling: keeps imported assets visible whatever their winding.
@@ -809,10 +975,18 @@ fn create_pipeline(device: &ash::Device, pass: vk::RenderPass, layout: vk::Pipel
     let multisample =
         vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(vk::SampleCountFlags::TYPE_1);
     let depth = vk::PipelineDepthStencilStateCreateInfo::default()
-        .depth_test_enable(true)
-        .depth_write_enable(true)
+        .depth_test_enable(!overlay)
+        .depth_write_enable(!overlay)
         .depth_compare_op(vk::CompareOp::LESS);
-    let blend_att = [vk::PipelineColorBlendAttachmentState::default().color_write_mask(vk::ColorComponentFlags::RGBA)];
+    let blend_att = [vk::PipelineColorBlendAttachmentState::default()
+        .color_write_mask(vk::ColorComponentFlags::RGBA)
+        .blend_enable(overlay)
+        .src_color_blend_factor(vk::BlendFactor::SRC_ALPHA)
+        .dst_color_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .color_blend_op(vk::BlendOp::ADD)
+        .src_alpha_blend_factor(vk::BlendFactor::ONE)
+        .dst_alpha_blend_factor(vk::BlendFactor::ONE_MINUS_SRC_ALPHA)
+        .alpha_blend_op(vk::BlendOp::ADD)];
     let blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&blend_att);
     let dynamic_states = [vk::DynamicState::VIEWPORT, vk::DynamicState::SCISSOR];
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);

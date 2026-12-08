@@ -12,8 +12,7 @@ pub(crate) struct Window {
     display: *mut xlib::Display,
     window: xlib::Window,
     wm_delete: xlib::Atom,
-    width: u32,
-    height: u32,
+    size: (u32, u32),
     has_mouse_pos: bool,
 }
 
@@ -43,7 +42,7 @@ impl Window {
                     | xlib::ButtonPressMask
                     | xlib::ButtonReleaseMask
                     | xlib::PointerMotionMask
-                    | xlib::StructureNotifyMask
+                    
                     | xlib::FocusChangeMask,
             );
             let title_c = CString::new(title).unwrap_or_default();
@@ -51,16 +50,26 @@ impl Window {
             let name = CString::new("WM_DELETE_WINDOW").unwrap();
             let mut wm_delete = xlib::XInternAtom(display, name.as_ptr(), xlib::False);
             xlib::XSetWMProtocols(display, window, &mut wm_delete, 1);
+            // The resolution is fixed for the whole run (changed only via settings
+            // + restart), so tell the window manager the window cannot be resized.
+            let hints = xlib::XAllocSizeHints();
+            (*hints).flags = xlib::PMinSize | xlib::PMaxSize;
+            (*hints).min_width = width as i32;
+            (*hints).max_width = width as i32;
+            (*hints).min_height = height as i32;
+            (*hints).max_height = height as i32;
+            xlib::XSetWMNormalHints(display, window, hints);
+            xlib::XFree(hints.cast());
             // Without this, a held key arrives as release/press pairs.
             xlib::XkbSetDetectableAutoRepeat(display, xlib::True, ptr::null_mut());
             xlib::XMapWindow(display, window);
             xlib::XFlush(display);
-            Window { display, window, wm_delete, width, height, has_mouse_pos: false }
+            Window { display, window, wm_delete, size: (width, height), has_mouse_pos: false }
         }
     }
 
     pub(crate) fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
+        self.size
     }
 
     /// Raw handles for `VK_KHR_xlib_surface`.
@@ -101,14 +110,6 @@ impl Window {
                             self.has_mouse_pos = true;
                         } else {
                             input.move_mouse(x, y);
-                        }
-                    }
-                    xlib::ConfigureNotify => {
-                        let (w, h) = (ev.configure.width as u32, ev.configure.height as u32);
-                        if (w, h) != (self.width, self.height) {
-                            self.width = w;
-                            self.height = h;
-                            out.push(Event::Resize(w, h));
                         }
                     }
                     xlib::FocusOut => input.clear_held(),
